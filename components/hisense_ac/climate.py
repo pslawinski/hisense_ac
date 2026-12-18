@@ -1,9 +1,12 @@
 from esphome.components import climate, sensor, uart
 import esphome.config_validation as cv
 import esphome.codegen as cg
+import esphome.final_validate as fv
 import esphome.pins as pins
 from esphome.const import (
+    CONF_BEEPER,
     CONF_ID,
+    CONF_UNIT_OF_MEASUREMENT,
     CONF_OUTDOOR_TEMPERATURE,
     DEVICE_CLASS_TEMPERATURE,
     DEVICE_CLASS_HUMIDITY,
@@ -33,6 +36,10 @@ CONF_RE_PIN = "re_pin"
 CONF_DE_PIN = "de_pin"
 CONF_COMBINE_COMMANDS = "combine_commands"
 CONF_RECEIVER_ALWAYS_ON = "receiver_always_on"
+CONF_FOLLOW_ME_SENSOR = "follow_me_sensor"
+CONF_FOLLOW_ME_SENSOR_UNIT = "follow_me_sensor_unit"
+CONF_FOLLOW_ME_INTERVAL = "follow_me_interval"
+CONF_SOMATOSENSORY_TEMPERATURE = "somatosensory_temperature"
 
 hisense_ac_ns = cg.esphome_ns.namespace("hisense_ac")
 AirconClimate = hisense_ac_ns.class_("AirconClimate", cg.PollingComponent, climate.Climate, uart.UARTDevice)
@@ -49,6 +56,24 @@ CONFIG_SCHEMA = cv.All(
             # Keep the RS485 receiver enabled while transmitting (re_pin stays
             # low). Our own frames are then heard and ignored.
             cv.Optional(CONF_RECEIVER_ALWAYS_ON, default=False): cv.boolean,
+            # Experimental (unverified fields, see docs/protocol.md).
+            # Report this sensor to the unit as its room temperature.
+            cv.Optional(CONF_FOLLOW_ME_SENSOR): cv.use_id(sensor.Sensor),
+            # Unit the follow-me sensor reports in. Taken from the sensor's
+            # unit_of_measurement when it has one.
+            cv.Optional(CONF_FOLLOW_ME_SENSOR_UNIT): cv.one_of("C", "F", upper=True),
+            cv.Optional(
+                CONF_FOLLOW_ME_INTERVAL, default="60s"
+            ): cv.positive_time_period_milliseconds,
+            # false: every command also clears the voice flag (no beep).
+            cv.Optional(CONF_BEEPER, default=True): cv.boolean,
+            # Status byte 24, in the unit's display unit (temperature_unit).
+            cv.Optional(CONF_SOMATOSENSORY_TEMPERATURE): sensor.sensor_schema(
+                icon=ICON_THERMOMETER,
+                accuracy_decimals=0,
+                device_class=DEVICE_CLASS_TEMPERATURE,
+                state_class=STATE_CLASS_MEASUREMENT,
+            ),
             cv.Optional(CONF_COMPRESSOR_FREQUENCY): sensor.sensor_schema(
                 unit_of_measurement=UNIT_HERTZ,
                 accuracy_decimals=0,
@@ -125,6 +150,40 @@ CONFIG_SCHEMA = cv.All(
 )
 
 
+def _unit_from_uom(uom):
+    uom = str(uom).strip().upper()
+    if uom in ("°F", "F", "DEGF"):
+        return "F"
+    if uom in ("°C", "C", "DEGC"):
+        return "C"
+    return None
+
+
+def _final_validate(config):
+    if CONF_FOLLOW_ME_SENSOR not in config:
+        return config
+    if CONF_FOLLOW_ME_SENSOR_UNIT in config:
+        return config
+    full = fv.full_config.get()
+    sensor_conf = full.get_config_for_path(
+        full.get_path_for_id(config[CONF_FOLLOW_ME_SENSOR])[:-1]
+    )
+    uom = sensor_conf.get(CONF_UNIT_OF_MEASUREMENT)
+    unit = _unit_from_uom(uom) if uom is not None else None
+    if unit is None:
+        raise cv.Invalid(
+            f"Can't tell whether {config[CONF_FOLLOW_ME_SENSOR]} reports C or F "
+            f"(unit_of_measurement: {uom!r}); set {CONF_FOLLOW_ME_SENSOR_UNIT}: C or F",
+            path=[CONF_FOLLOW_ME_SENSOR],
+        )
+    # ESPHome ignores the return value of a final validator; to_code reads this.
+    config[CONF_FOLLOW_ME_SENSOR_UNIT] = unit
+    return config
+
+
+FINAL_VALIDATE_SCHEMA = _final_validate
+
+
 async def to_code(config):
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
@@ -134,6 +193,25 @@ async def to_code(config):
     cg.add(var.set_temperature_unit(config[CONF_TEMPERATURE_UNIT]))
     cg.add(var.set_combine_commands(config[CONF_COMBINE_COMMANDS]))
     cg.add(var.set_receiver_always_on(config[CONF_RECEIVER_ALWAYS_ON]))
+    cg.add(var.set_beeper(config[CONF_BEEPER]))
+    cg.add(var.set_follow_me_interval(config[CONF_FOLLOW_ME_INTERVAL]))
+
+    if CONF_FOLLOW_ME_SENSOR in config:
+        sens = await cg.get_variable(config[CONF_FOLLOW_ME_SENSOR])
+        # Filled in by _final_validate when not given.
+        fahrenheit = config.get(CONF_FOLLOW_ME_SENSOR_UNIT) == "F"
+        cg.add(var.set_follow_me_sensor(sens, fahrenheit))
+    if CONF_SOMATOSENSORY_TEMPERATURE in config:
+        conf = config[CONF_SOMATOSENSORY_TEMPERATURE]
+        if CONF_UNIT_OF_MEASUREMENT not in conf:
+            conf = {
+                **conf,
+                CONF_UNIT_OF_MEASUREMENT: "°F"
+                if config[CONF_TEMPERATURE_UNIT] == "F"
+                else "°C",
+            }
+        sens = await sensor.new_sensor(conf)
+        cg.add(var.set_somatosensory_temperature_sensor(sens))
 
     if CONF_COMPRESSOR_FREQUENCY in config:
         sens = await sensor.new_sensor(config[CONF_COMPRESSOR_FREQUENCY])

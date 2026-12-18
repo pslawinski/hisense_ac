@@ -65,6 +65,16 @@ class AirconClimate : public PollingComponent, public climate::Climate, public u
   void set_indoor_pipe_temperature_sensor(sensor::Sensor *s) { this->indoor_pipe_temperature_ = s; }
   void set_indoor_humidity_setting_sensor(sensor::Sensor *s) { this->indoor_humidity_setting_ = s; }
   void set_indoor_humidity_status_sensor(sensor::Sensor *s) { this->indoor_humidity_status_ = s; }
+  void set_somatosensory_temperature_sensor(sensor::Sensor *s) { this->somatosensory_temperature_ = s; }
+  // Follow me: report this sensor's reading to the unit as its room temperature.
+  // `fahrenheit` is the unit the sensor reports in.
+  void set_follow_me_sensor(sensor::Sensor *s, bool fahrenheit) {
+    this->follow_me_sensor_ = s;
+    this->follow_me_sensor_fahrenheit_ = fahrenheit;
+  }
+  void set_follow_me_interval(uint32_t ms) { this->follow_me_interval_ms_ = ms; }
+  // false: every set frame also clears the (unverified) voice flag.
+  void set_beeper(bool beeper) { this->beeper_ = beeper; }
   void set_re_pin(GPIOPin *pin) { this->re_pin_ = pin; }
   void set_de_pin(GPIOPin *pin) { this->de_pin_ = pin; }
 
@@ -75,6 +85,11 @@ class AirconClimate : public PollingComponent, public climate::Climate, public u
     ESP_LOGCONFIG(TAG, "  Temperature unit: %s", this->fahrenheit_ ? "F" : "C");
     ESP_LOGCONFIG(TAG, "  Combine commands: %s", YESNO(this->combine_commands_));
     ESP_LOGCONFIG(TAG, "  Receiver always on: %s", YESNO(this->receiver_always_on_));
+    ESP_LOGCONFIG(TAG, "  Beeper: %s", YESNO(this->beeper_));
+    if (this->follow_me_sensor_ != nullptr) {
+      ESP_LOGCONFIG(TAG, "  Follow me: sensor in %s, every %u ms (experimental)",
+                    this->follow_me_sensor_fahrenheit_ ? "F" : "C", (unsigned) this->follow_me_interval_ms_);
+    }
     LOG_PIN("  RE pin: ", this->re_pin_);
     LOG_PIN("  DE pin: ", this->de_pin_);
     LOG_UPDATE_INTERVAL(this);
@@ -145,6 +160,7 @@ class AirconClimate : public PollingComponent, public climate::Climate, public u
       ESP_LOGW(TAG, "RX stalled mid-frame; discarded %u bytes", (unsigned) n);
       this->reply_failed_("Incomplete reply");
     }
+    this->follow_me_check_(now);
     this->service_queue_(now);
 
     if (now - this->stats_ms_ >= 60000) {
@@ -156,6 +172,23 @@ class AirconClimate : public PollingComponent, public climate::Climate, public u
   }
 
   void update() override { this->enqueue_query_(); }
+
+  // Diagnostics: send one raw field, ((value << 1) | 1) << shift in frame byte
+  // `index`, in a frame of its own. Meant for trying out unverified fields from
+  // an API action. Returns false if index is outside 16..45, shift > 7 or the
+  // value doesn't fit in the byte. Takes int so out-of-range values from a
+  // lambda are rejected instead of wrapping.
+  bool send_field(int index, int shift, int value) {
+    proto::Command c;
+    if (index < 0 || index > 255 || shift < 0 || shift > 255 || value < 0 || value > 255 ||
+        !c.set_raw((uint8_t) index, (uint8_t) shift, (uint8_t) value)) {
+      ESP_LOGW(TAG, "send_field: rejected byte %d shift %d value %d", index, shift, value);
+      return false;
+    }
+    ESP_LOGI(TAG, "send_field: byte %d shift %d value %d", index, shift, value);
+    this->enqueue_set_(c, /*allow_merge=*/false);
+    return true;
+  }
 
   void control(const climate::ClimateCall &call) override {
     // Each group is one logical change. With combine_commands (default) they are
@@ -364,10 +397,12 @@ class AirconClimate : public PollingComponent, public climate::Climate, public u
       }
     }
     // Coalesce with the previous unsent set command (for example while a
-    // slider is being dragged). Power changes are never merged.
+    // slider is being dragged). Power changes and send_field() frames are
+    // never merged.
     if (allow_merge && this->combine_commands_ && pos > start) {
       Pending &prev = this->queue_[pos - 1];
-      if (!prev.query && !prev.cmd.has(proto::FIELD_POWER) && !cmd.has(proto::FIELD_POWER)) {
+      if (!prev.query && !prev.cmd.has(proto::FIELD_POWER) && !cmd.has(proto::FIELD_POWER) &&
+          prev.cmd.raw_count() == 0 && cmd.raw_count() == 0) {
         prev.cmd.merge(cmd);
         ESP_LOGD(TAG, "Merged into queued command: %s", describe_(prev.cmd).c_str());
         return;
@@ -415,8 +450,13 @@ class AirconClimate : public PollingComponent, public climate::Climate, public u
       ESP_LOGV(TAG, "Sending status request");
       this->transmit_(proto::build_query());
     } else {
-      ESP_LOGD(TAG, "Sending: %s", describe_(p.cmd).c_str());
-      this->transmit_(p.cmd.frame());
+      proto::Command c = p.cmd;
+      // Experimental: clear the voice flag so the unit doesn't beep.
+      if (!this->beeper_ && !c.has(proto::FIELD_VOICE) &&
+          !c.has_raw_at(proto::FIELD_POS[proto::FIELD_VOICE].index, proto::FIELD_POS[proto::FIELD_VOICE].shift))
+        c.set(proto::FIELD_VOICE, 0);
+      ESP_LOGD(TAG, "Sending: %s", describe_(c).c_str());
+      this->transmit_(c.frame());
     }
     this->awaiting_ = true;
     this->tx_count_++;
@@ -498,6 +538,7 @@ class AirconClimate : public PollingComponent, public climate::Climate, public u
     // Long (0x97) status frames share the first 82 bytes with the normal one.
     memcpy(&this->status_, data, sizeof(Device_Status));
     const Device_Status &s = this->status_;
+    this->log_status_diff_(data);
 
     ESP_LOGV(TAG,
              "status: wind=%u sleep=%u run=%u mode=%u set=%u room=%u pipe=%u hum=%d/%d "
@@ -520,6 +561,7 @@ class AirconClimate : public PollingComponent, public climate::Climate, public u
     set_sensor_(this->indoor_pipe_temperature_, s.indoor_pipe_temperature);
     set_sensor_(this->indoor_humidity_setting_, s.indoor_humidity_setting);
     set_sensor_(this->indoor_humidity_status_, s.indoor_humidity_status);
+    set_sensor_(this->somatosensory_temperature_, s.somatosensory_temperature);
 
     if (!apply_climate_state) {
       ESP_LOGV(TAG, "Status not applied to climate state (command pending)");
@@ -612,6 +654,72 @@ class AirconClimate : public PollingComponent, public climate::Climate, public u
       this->published_once_ = true;
       this->publish_state();
     }
+  }
+
+  // ---------------- Follow me (experimental) ----------------
+
+  // Sends the follow-me reading when it first becomes valid, every
+  // follow_me_interval, and when it moves by a degree or more. Sends nothing
+  // while the sensor has no valid reading.
+  void follow_me_check_(uint32_t now) {
+    if (this->follow_me_sensor_ == nullptr)
+      return;
+    const float raw = this->follow_me_sensor_->state;
+    if (!this->follow_me_sensor_->has_state() || std::isnan(raw)) {
+      if (this->follow_me_active_) {
+        ESP_LOGW(TAG, "Follow me: sensor unavailable; not sending");
+        this->follow_me_active_ = false;
+      }
+      return;
+    }
+    float v = raw;
+    if (this->follow_me_sensor_fahrenheit_ && !this->fahrenheit_)
+      v = (raw - 32.0f) / 1.8f;
+    else if (!this->follow_me_sensor_fahrenheit_ && this->fahrenheit_)
+      v = raw * 1.8f + 32.0f;
+    const bool due = !this->follow_me_active_ || now - this->follow_me_sent_ms_ >= this->follow_me_interval_ms_ ||
+                     std::fabs(v - this->follow_me_sent_value_) >= 1.0f;
+    if (!due)
+      return;
+    int t = (int) lroundf(v);
+    t = t < 0 ? 0 : (t > 127 ? 127 : t);
+    proto::Command c;
+    c.set(proto::FIELD_SOMATO_TEMP, (uint8_t) t);
+    c.set(proto::FIELD_SOMATO_CTRL, 1);
+    ESP_LOGD(TAG, "Follow me: %d %s", t, this->fahrenheit_ ? "F" : "C");
+    this->enqueue_set_(c);
+    this->follow_me_active_ = true;
+    this->follow_me_sent_ms_ = now;
+    this->follow_me_sent_value_ = v;
+  }
+
+  // ---------------- Diagnostics ----------------
+
+  // Bytes that change on their own (room and pipe temperature, humidity, clock,
+  // and from 38 on faults and compressor data); left out of the diff log.
+  static bool status_byte_volatile_(size_t i) {
+    return i == 20 || i == 21 || i == 23 || i == 28 || i == 29 || i >= STATUS_DIFF_END;
+  }
+
+  // Logs every status byte that changed since the last valid status frame, to
+  // find which bytes react to an experiment.
+  void log_status_diff_(const uint8_t *data) {
+    if (this->have_prev_status_) {
+      std::string out;
+      char buf[24];
+      for (size_t i = STATUS_DIFF_START; i < STATUS_DIFF_END; i++) {
+        if (status_byte_volatile_(i) || data[i] == this->prev_status_[i])
+          continue;
+        snprintf(buf, sizeof(buf), "[%u] %02X->%02X ", (unsigned) i, this->prev_status_[i], data[i]);
+        out += buf;
+      }
+      if (!out.empty()) {
+        out.pop_back();
+        ESP_LOGD(TAG, "Status changed: %s", out.c_str());
+      }
+    }
+    memcpy(this->prev_status_, data, STATUS_DIFF_END);
+    this->have_prev_status_ = true;
   }
 
   // ---------------- Helpers ----------------
@@ -723,13 +831,18 @@ class AirconClimate : public PollingComponent, public climate::Climate, public u
   static std::string describe_(const proto::Command &c) {
     static const char *const NAMES[proto::FIELD_COUNT] = {
         "fan", "sleep", "power", "mode", "temp", "unit_f", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-        "h_swing", "v_swing", nullptr, "turbo", "eco", nullptr, nullptr, "quiet", "display", nullptr, nullptr};
+        "h_swing", "v_swing", nullptr, "turbo", "eco", nullptr, nullptr, "quiet", "display", nullptr, nullptr,
+        "follow_me_temp", "follow_me", "voice"};
     std::string out;
-    char buf[16];
+    char buf[24];
     for (uint8_t f = 0; f < proto::FIELD_COUNT; f++) {
       if (NAMES[f] == nullptr || !c.has(static_cast<proto::Field>(f)))
         continue;
       snprintf(buf, sizeof(buf), "%s=%u ", NAMES[f], c.get(static_cast<proto::Field>(f)));
+      out += buf;
+    }
+    for (uint8_t i = 0; i < c.raw_count(); i++) {
+      snprintf(buf, sizeof(buf), "raw[%u.%u]=%u ", c.raw(i).index, c.raw(i).shift, c.raw(i).value);
       out += buf;
     }
     if (!out.empty())
@@ -749,12 +862,26 @@ class AirconClimate : public PollingComponent, public climate::Climate, public u
   sensor::Sensor *indoor_pipe_temperature_{nullptr};
   sensor::Sensor *indoor_humidity_setting_{nullptr};
   sensor::Sensor *indoor_humidity_status_{nullptr};
+  sensor::Sensor *somatosensory_temperature_{nullptr};
+  sensor::Sensor *follow_me_sensor_{nullptr};
   GPIOPin *re_pin_{nullptr};
   GPIOPin *de_pin_{nullptr};
 
   bool fahrenheit_{true};
   bool combine_commands_{true};
   bool receiver_always_on_{false};
+  bool beeper_{true};
+
+  bool follow_me_sensor_fahrenheit_{false};
+  uint32_t follow_me_interval_ms_{60000};
+  bool follow_me_active_{false};  // a reading has been sent and the sensor is still valid
+  uint32_t follow_me_sent_ms_{0};
+  float follow_me_sent_value_{NAN};
+
+  static const size_t STATUS_DIFF_START = 16;
+  static const size_t STATUS_DIFF_END = 38;
+  uint8_t prev_status_[STATUS_DIFF_END]{};
+  bool have_prev_status_{false};
 
   proto::FrameParser parser_;
   Device_Status status_{};

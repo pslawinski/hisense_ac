@@ -71,6 +71,10 @@ enum Field : uint8_t {
   FIELD_DISPLAY,  // front panel display
   FIELD_U37_2,    // unknown; sent with horizontal swing changes
   FIELD_U37_4,    // unknown; sent with horizontal swing changes
+  // Not captured from the dongle; mapped from the status struct (docs/protocol.md).
+  FIELD_SOMATO_TEMP,  // "I Feel" / follow-me room temperature, in the unit's display unit
+  FIELD_SOMATO_CTRL,  // 1 = use FIELD_SOMATO_TEMP instead of the unit's own sensor
+  FIELD_VOICE,        // beeper: 0 = silent
   FIELD_COUNT,
 };
 
@@ -103,7 +107,12 @@ static const FieldPos FIELD_POS[FIELD_COUNT] = {
     {36, 6},  // DISPLAY
     {37, 2},  // U37_2
     {37, 4},  // U37_4
+    {21, 0},  // SOMATO_TEMP (unverified)
+    {22, 0},  // SOMATO_CTRL (unverified)
+    {35, 2},  // VOICE (unverified)
 };
+
+static_assert(FIELD_COUNT <= 32, "Command::present_ is a 32-bit mask");
 
 // Width of each field's value in bits, so a bad value can't spill into the
 // neighbouring field.
@@ -112,8 +121,10 @@ static inline uint8_t field_value_bits(Field f) {
     case FIELD_FAN:
     case FIELD_SLEEP:
     case FIELD_TEMP:
+    case FIELD_SOMATO_TEMP:
       return 7;
     case FIELD_MODE:
+    case FIELD_SOMATO_CTRL:
       return 3;
     default:
       return 1;
@@ -121,6 +132,11 @@ static inline uint8_t field_value_bits(Field f) {
 }
 
 static const size_t SET_BODY_LEN = 32;    // bytes after CMD in a 0x65 frame
+static const uint8_t SET_BODY_START = 14; // frame index of the first body byte
+// Range accepted for raw fields (Command::set_raw). Bytes 14 and 15 are always
+// zero in captured frames.
+static const uint8_t RAW_FIRST_BYTE = 16;
+static const uint8_t RAW_LAST_BYTE = 45;
 static const size_t QUERY_BODY_LEN = 3;   // bytes after CMD in a 0x66 frame
 
 // Appends `raw` (an unstuffed frame starting with F4 F5 and ending just before
@@ -176,8 +192,47 @@ class Command {
   }
   bool has(Field f) const { return f < FIELD_COUNT && (present_ & (1ul << f)); }
   uint8_t get(Field f) const { return values_[f]; }
-  bool empty() const { return present_ == 0; }
-  void clear() { present_ = 0; }
+  bool empty() const { return present_ == 0 && raw_count_ == 0; }
+  void clear() {
+    present_ = 0;
+    raw_count_ = 0;
+  }
+
+  // A field that has no Field entry, for experiments: ((value << 1) | 1) << shift
+  // is ORed into frame byte `index`. Returns false (and changes nothing) if the
+  // byte is outside RAW_FIRST_BYTE..RAW_LAST_BYTE, the encoded value doesn't fit
+  // in the byte, or MAX_RAW raw fields are already set.
+  static const uint8_t MAX_RAW = 4;
+  struct Raw {
+    uint8_t index, shift, value;
+  };
+  static bool raw_fits(uint8_t index, uint8_t shift, uint8_t value) {
+    if (index < RAW_FIRST_BYTE || index > RAW_LAST_BYTE || shift > 7)
+      return false;
+    return ((((uint32_t) value << 1) | 1) << shift) <= 0xFF;
+  }
+  bool set_raw(uint8_t index, uint8_t shift, uint8_t value) {
+    if (!raw_fits(index, shift, value))
+      return false;
+    for (uint8_t i = 0; i < raw_count_; i++) {
+      if (raw_[i].index == index && raw_[i].shift == shift) {
+        raw_[i].value = value;
+        return true;
+      }
+    }
+    if (raw_count_ >= MAX_RAW)
+      return false;
+    raw_[raw_count_++] = {index, shift, value};
+    return true;
+  }
+  uint8_t raw_count() const { return raw_count_; }
+  const Raw &raw(uint8_t i) const { return raw_[i]; }
+  bool has_raw_at(uint8_t index, uint8_t shift) const {
+    for (uint8_t i = 0; i < raw_count_; i++)
+      if (raw_[i].index == index && raw_[i].shift == shift)
+        return true;
+    return false;
+  }
 
   // Fields set in `other` override the ones here.
   void merge(const Command &other) {
@@ -185,6 +240,8 @@ class Command {
       if (other.has(static_cast<Field>(f)))
         set(static_cast<Field>(f), other.values_[f]);
     }
+    for (uint8_t i = 0; i < other.raw_count_; i++)
+      set_raw(other.raw_[i].index, other.raw_[i].shift, other.raw_[i].value);
   }
 
   std::vector<uint8_t> frame() const {
@@ -194,14 +251,18 @@ class Command {
       if (!has(static_cast<Field>(f)))
         continue;
       const FieldPos &p = FIELD_POS[f];
-      body[p.index - 14] |= static_cast<uint8_t>(((values_[f] << 1) | 1) << p.shift);
+      body[p.index - SET_BODY_START] |= static_cast<uint8_t>(((values_[f] << 1) | 1) << p.shift);
     }
+    for (uint8_t i = 0; i < raw_count_; i++)
+      body[raw_[i].index - SET_BODY_START] |= static_cast<uint8_t>(((raw_[i].value << 1) | 1) << raw_[i].shift);
     return build_frame(CMD_SET, body, SET_BODY_LEN);
   }
 
  private:
   uint32_t present_{0};
   uint8_t values_[FIELD_COUNT]{};
+  Raw raw_[MAX_RAW]{};
+  uint8_t raw_count_{0};
 };
 
 // Receive-side parser. Feed it one byte at a time; it handles byte stuffing,

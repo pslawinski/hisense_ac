@@ -62,6 +62,10 @@ void esp_log_printf_(int level, const char *tag, int line, const char *format, .
 struct FakeUnit {
   uint8_t fan = 0, sleep = 0, power = 0, mode = proto::MODE_COOL, temp = 75, unit_f = 1;
   uint8_t h_swing = 0, v_swing = 0, turbo = 0, eco = 0, quiet = 0;
+  // Unverified fields (docs/protocol.md), modelled as assumed.
+  uint8_t somato_temp = 0, somato_ctrl = 0, voice = 1;
+  uint8_t room = 77;  // status byte 20, in F (converted for a C unit)
+  int follow_me_frames = 0;  // set frames carrying FIELD_SOMATO_TEMP
   uint32_t reply_delay_ms = 30;
   bool mute = false;          // never reply
   int drop_byte_in_next = -1; // drop this byte index from the next reply
@@ -115,6 +119,9 @@ struct FakeUnit {
           case proto::FIELD_TURBO: turbo = v; break;
           case proto::FIELD_ECO: eco = v; break;
           case proto::FIELD_QUIET: quiet = v; break;
+          case proto::FIELD_SOMATO_TEMP: somato_temp = v; follow_me_frames++; break;
+          case proto::FIELD_SOMATO_CTRL: somato_ctrl = v; break;
+          case proto::FIELD_VOICE: voice = v; break;
           default: break;
         }
       }
@@ -138,7 +145,10 @@ struct FakeUnit {
       s.mode_status = mode;
       s.indoor_temperature_setting =
           (setpoint_in_c && unit_f) ? (uint8_t) lroundf((temp - 32) / 1.8f) : temp;
-      s.indoor_temperature_status = unit_f ? 77 : 25;
+      s.indoor_temperature_status = unit_f ? room : (uint8_t) lroundf((room - 32) / 1.8f);
+      // With follow me on, the unit reports the follow-me reading; otherwise
+      // its own room temperature.
+      s.somatosensory_temperature = somato_ctrl ? somato_temp : s.indoor_temperature_status;
       s.left_right = h_swing;
       s.up_down = v_swing;
       s.compressor_frequency = power && mode != proto::MODE_FAN ? 40 : 0;
@@ -296,6 +306,23 @@ struct Rig {
 };
 
 static void reset_logs() { g_logs.clear(); }
+
+static int count_logs(const char *needle) {
+  int n = 0;
+  for (auto &l : g_logs)
+    if (l.find(needle) != std::string::npos)
+      n++;
+  return n;
+}
+
+// Set frames the unit received, in order.
+static std::vector<std::vector<uint8_t>> set_frames(const Rig &r) {
+  std::vector<std::vector<uint8_t>> out;
+  for (auto &f : r.unit.received)
+    if (f[13] == proto::CMD_SET)
+      out.push_back(f);
+  return out;
+}
 
 static void test_boot_asserts_unit_and_polls() {
   printf("boot\n");
@@ -642,6 +669,176 @@ static void test_receiver_always_on() {
   CHECK(d.re_pin.rises >= 2);
 }
 
+// ---------------------------------------------------------------- experimental
+
+static void test_follow_me_periodic_and_on_change() {
+  printf("follow me: periodic, on change, sensor\n");
+  reset_logs();
+  Rig r;
+  sensor::Sensor room, somato;
+  r.ac->set_follow_me_sensor(&room, /*fahrenheit=*/false);
+  r.ac->set_follow_me_interval(60000);
+  r.ac->set_somatosensory_temperature_sensor(&somato);
+  room.publish_state(10.0f);  // 50 F
+  r.run(6000);
+  CHECK(r.unit.follow_me_frames == 1);
+  CHECK(r.unit.somato_temp == 50 && r.unit.somato_ctrl == 1);
+  CHECK(somato.has_state() && somato.state == 50.0f);
+  r.run(125000);  // ~60 s and ~120 s after the first
+  CHECK(r.unit.follow_me_frames == 3);
+  // Less than a degree (F): no extra frame.
+  int n = r.unit.follow_me_frames;
+  room.publish_state(10.3f);  // 50.54 F
+  r.run(10000);
+  CHECK(r.unit.follow_me_frames == n);
+  // A degree or more: sent right away.
+  room.publish_state(10.6f);  // 51.08 F
+  r.run(6000);
+  CHECK(r.unit.follow_me_frames == n + 1);
+  CHECK(r.unit.somato_temp == 51);
+  CHECK(somato.state == 51.0f);
+  CHECK(count_logs("Status changed: [24] 32->33") == 1);  // diff log: 50 -> 51
+  // Clamped to 0..127 in the configured unit.
+  room.publish_state(60.0f);  // 140 F
+  r.run(6000);
+  CHECK(r.unit.somato_temp == 127);
+  CHECK(r.errors_logged() == 0);
+}
+
+static void test_follow_me_units() {
+  printf("follow me: F sensor into a C unit\n");
+  reset_logs();
+  Rig r(/*fahrenheit=*/false);
+  sensor::Sensor room;
+  r.ac->set_follow_me_sensor(&room, /*fahrenheit=*/true);
+  room.publish_state(50.0f);  // 10 C
+  r.run(6000);
+  CHECK(r.unit.somato_temp == 10 && r.unit.somato_ctrl == 1);
+  room.publish_state(-40.0f);  // below 0: clamped
+  r.run(6000);
+  CHECK(r.unit.somato_temp == 0);
+}
+
+static void test_follow_me_stops_when_unavailable() {
+  printf("follow me: stops while the sensor is unavailable\n");
+  reset_logs();
+  Rig r;
+  sensor::Sensor room;
+  r.ac->set_follow_me_sensor(&room, false);
+  r.run(6000);
+  CHECK(r.unit.follow_me_frames == 0);  // no reading yet
+  room.publish_state(21.0f);
+  r.run(6000);
+  CHECK(r.unit.follow_me_frames == 1);
+  room.publish_state(NAN);
+  r.run(200000);
+  CHECK(r.unit.follow_me_frames == 1);
+  CHECK(count_logs("sensor unavailable") == 1);
+  room.publish_state(22.0f);
+  r.run(6000);
+  CHECK(r.unit.follow_me_frames == 2);
+  CHECK(r.unit.somato_temp == 72);
+}
+
+static void test_beeper_off() {
+  printf("beeper: false clears the voice flag in every set frame\n");
+  reset_logs();
+  Rig quiet;
+  quiet.ac->set_beeper(false);
+  quiet.run(4000);
+  auto c = quiet.call();
+  c.set_mode(climate::CLIMATE_MODE_COOL);
+  c.perform();
+  quiet.run(6000);
+  auto c2 = quiet.call();
+  c2.set_mode(climate::CLIMATE_MODE_OFF);
+  c2.perform();
+  quiet.run(6000);
+  auto frames = set_frames(quiet);
+  CHECK(frames.size() == 3);  // unit, cool, off
+  for (auto &f : frames)
+    CHECK((f[35] & 0x0C) == 0x04);  // flag set, value 0
+  CHECK(quiet.unit.voice == 0);
+  // The captured power-off bytes are untouched.
+  CHECK(frames.back()[18] == 0x04 && frames.back()[33] == 0x55);
+  // Default: the voice field is never sent.
+  Rig loud;
+  loud.run(4000);
+  auto c3 = loud.call();
+  c3.set_mode(climate::CLIMATE_MODE_COOL);
+  c3.perform();
+  loud.run(6000);
+  for (auto &f : set_frames(loud))
+    CHECK((f[35] & 0x0C) == 0);
+  CHECK(loud.unit.voice == 1);
+}
+
+static void test_send_field() {
+  printf("send_field: bounds and own frame\n");
+  reset_logs();
+  Rig r;
+  r.run(4000);
+  int before = r.unit.set_frames;
+  CHECK(!r.ac->send_field(15, 0, 0));   // below the body fields
+  CHECK(!r.ac->send_field(46, 0, 0));   // past the body
+  CHECK(!r.ac->send_field(-1, 0, 0));
+  CHECK(!r.ac->send_field(300, 0, 0));  // would wrap to 44 as uint8_t
+  CHECK(!r.ac->send_field(20, 8, 0));
+  CHECK(!r.ac->send_field(20, -1, 0));
+  CHECK(!r.ac->send_field(20, 0, 128)); // (257) doesn't fit
+  CHECK(!r.ac->send_field(20, 7, 1));   // 0x180
+  CHECK(!r.ac->send_field(20, 0, -1));
+  CHECK(count_logs("send_field: rejected") == 9);
+  r.run(6000);
+  CHECK(r.unit.set_frames == before);
+  CHECK(r.ac->send_field(35, 2, 0));  // voice off
+  r.run(6000);
+  CHECK(r.unit.set_frames == before + 1);
+  auto f = set_frames(r).back();
+  CHECK(f[35] == 0x04);
+  for (size_t i = 14; i < 46; i++)
+    if (i != 35)
+      CHECK(f[i] == 0);
+  CHECK(r.unit.voice == 0);
+  CHECK(count_logs("raw[35.2]=0") >= 1);
+  // A user command queued at the same time isn't merged into it.
+  CHECK(r.ac->send_field(45, 6, 1));
+  auto c = r.call();
+  c.set_target_temperature(23.3333f);  // 74F
+  c.perform();
+  r.run(8000);
+  CHECK(r.unit.set_frames == before + 3);
+  CHECK(r.unit.temp == 74);
+  // With beeper off, a send_field for the voice field wins.
+  Rig q;
+  q.ac->set_beeper(false);
+  q.run(4000);
+  CHECK(q.unit.voice == 0);
+  CHECK(q.ac->send_field(35, 2, 1));
+  q.run(6000);
+  CHECK(q.unit.voice == 1);
+  CHECK(set_frames(q).back()[35] == 0x0C);
+}
+
+static void test_status_diff_log() {
+  printf("status diff log skips volatile bytes\n");
+  reset_logs();
+  Rig r;
+  r.unit.power = 1;
+  r.run(8000);
+  CHECK(count_logs("Status changed") == 0);  // nothing changed between polls
+  r.unit.room = 80;       // byte 20 (volatile), also moves byte 24
+  r.unit.sleep = 2;       // byte 17
+  r.run(6000);
+  CHECK(count_logs("Status changed: [17] 00->02 [24] 4D->50") == 1);
+  CHECK(count_logs("[20]") == 0);
+  r.unit.room = 81;
+  r.unit.somato_ctrl = 1;  // keep byte 24 fixed at somato_temp
+  r.unit.somato_temp = 80;
+  r.run(6000);
+  CHECK(count_logs("Status changed") == 1);  // only byte 20 changed
+}
+
 int main(int argc, char **argv) {
   g_verbose = argc > 1;
   test_boot_asserts_unit_and_polls();
@@ -661,6 +858,12 @@ int main(int argc, char **argv) {
   test_setpoint_reported_in_celsius();
   test_corrupted_reply_retried_quickly();
   test_receiver_always_on();
+  test_follow_me_periodic_and_on_change();
+  test_follow_me_units();
+  test_follow_me_stops_when_unavailable();
+  test_beeper_off();
+  test_send_field();
+  test_status_diff_log();
   printf("%d checks, %d failures\n", checks, failures);
   return failures ? 1 : 0;
 }

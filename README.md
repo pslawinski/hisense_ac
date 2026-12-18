@@ -59,6 +59,53 @@ Lambdas that refer to the C++ class should use `esphome::hisense_ac::AirconClima
 - `receiver_always_on`: Keep the RS485 receiver enabled while transmitting, so `re_pin` never goes high (default: `false`). Useful for checking whether `re_pin` switching is involved in lost bytes. Our own frames are then heard back and ignored.
 - `update_interval`: How often to poll the unit for status (default: `5s`).
 
+### Experimental options
+
+These use fields that were never captured from the original dongle. Their positions are an educated guess from the status frame layout (see [docs/protocol.md](docs/protocol.md)) and may do nothing, or something else, on your unit.
+
+- `follow_me_sensor`: ID of a temperature sensor to report to the unit as its room temperature ("I Feel" / follow me). The reading is sent when it first becomes available, every `follow_me_interval`, and whenever it moves by a degree or more, converted to `temperature_unit` and clamped to 0-127. Nothing is sent while the sensor has no valid reading.
+- `follow_me_sensor_unit`: `C` or `F`, the unit `follow_me_sensor` reports in. Only needed if that sensor has no `unit_of_measurement` (for example a `homeassistant` sensor).
+- `follow_me_interval`: How often to resend the follow-me reading (default: `60s`).
+- `beeper`: Set to `false` to clear the voice flag in every command, which should stop the unit from beeping (default: `true`).
+- `somatosensory_temperature`: Sensor for status byte 24, the unit's "I Feel" temperature, in `temperature_unit`. If follow me works, this should track `follow_me_sensor`.
+
+```yaml
+sensor:
+  - platform: homeassistant
+    id: bedroom_temp
+    entity_id: sensor.bedroom_temperature
+
+climate:
+  - platform: hisense_ac
+    id: mini_split
+    # ... other options
+    follow_me_sensor: bedroom_temp
+    follow_me_sensor_unit: F
+    beeper: false
+    somatosensory_temperature:
+      name: "I Feel Temperature"
+```
+
+### Diagnostics
+
+At `DEBUG` log level, every status frame that differs from the previous one logs the changed bytes, for example `Status changed: [24] 4D->32`. Bytes that change on their own (20, 21, 23, 28, 29 and 38 onward) are left out.
+
+`send_field(byte, shift, value)` sends one raw field, `((value << 1) | 1) << shift` in frame byte `byte`, in a frame of its own. It rejects a byte outside 16-45, a shift above 7, or a value that doesn't fit in the byte, and returns whether it queued the frame. Expose it to Home Assistant with an API action:
+
+```yaml
+api:
+  actions:
+    - action: send_field
+      variables:
+        byte_index: int
+        shift: int
+        value: int
+      then:
+        - lambda: 'id(mini_split).send_field(byte_index, shift, value);'
+```
+
+Then call `esphome.<device>_send_field` from Home Assistant, for example with `byte_index: 35, shift: 2, value: 0` (voice off), and watch the log.
+
 On an ESP8266, use the hardware UART (`tx_pin: 1`, `rx_pin: 3`, with `logger: baud_rate: 0`) and set `rx_buffer_size: 1024` under `uart:`. The default 256-byte buffer only covers about a quarter second of traffic at 9600 baud, which WiFi can occasionally block `loop()` for.
 
 ## Supported Sensors

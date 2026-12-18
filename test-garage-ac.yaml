@@ -3,7 +3,7 @@ esphome:
   friendly_name: garage_ac
 
 external_components:
-  - source: github://pslawinski/hisense_ac@rename
+  - source: github://pslawinski/hisense_ac@followme
 
 uart:
   tx_pin: 1

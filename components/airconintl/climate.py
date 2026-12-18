@@ -24,6 +24,7 @@ def _warn_deprecated(config):
 
 
 CONFIG_SCHEMA = cv.All(_warn_deprecated, hisense_ac_climate.CONFIG_SCHEMA)
+FINAL_VALIDATE_SCHEMA = getattr(hisense_ac_climate, "FINAL_VALIDATE_SCHEMA", None)
 
 
 async def to_code(config):

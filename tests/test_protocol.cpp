@@ -179,6 +179,53 @@ static void test_command_api() {
   CHECK(f[19] == 0x91);  // 72
 }
 
+// Fields mapped from the status struct, not captured (docs/protocol.md).
+static void test_unverified_fields() {
+  Command c;
+  CHECK(!c.set(FIELD_SOMATO_TEMP, 128));
+  CHECK(!c.set(FIELD_SOMATO_CTRL, 8));
+  CHECK(!c.set(FIELD_VOICE, 2));
+  CHECK(c.set(FIELD_SOMATO_TEMP, 50));
+  CHECK(c.set(FIELD_SOMATO_CTRL, 1));
+  CHECK(c.set(FIELD_VOICE, 0));
+  auto f = c.frame();
+  CHECK(f[21] == ((50 << 1) | 1));
+  CHECK(f[22] == 0x03);
+  CHECK(f[35] == 0x04);  // flag only: voice = 0
+  for (size_t i = 14; i < 46; i++)
+    if (i != 21 && i != 22 && i != 35)
+      CHECK(f[i] == 0);
+
+  // Raw fields
+  CHECK(!Command::raw_fits(15, 0, 0));
+  CHECK(!Command::raw_fits(46, 0, 0));
+  CHECK(!Command::raw_fits(20, 8, 0));
+  CHECK(!Command::raw_fits(20, 7, 1));   // (3 << 7) = 0x180
+  CHECK(Command::raw_fits(20, 6, 1));    // 0xC0
+  CHECK(!Command::raw_fits(20, 6, 2));   // (5 << 6) = 0x140
+  CHECK(Command::raw_fits(20, 6, 0));    // 0x40
+  CHECK(Command::raw_fits(20, 0, 127));  // 0xFF
+  CHECK(!Command::raw_fits(20, 0, 128));
+  CHECK(!Command::raw_fits(20, 1, 64));
+  Command r;
+  CHECK(!r.set_raw(15, 0, 0));
+  CHECK(r.empty());
+  CHECK(r.set_raw(36, 6, 0));
+  CHECK(!r.empty());
+  CHECK(r.has_raw_at(36, 6) && !r.has_raw_at(36, 4));
+  auto g = r.frame();
+  CHECK(g[36] == 0x40);  // same bits as FIELD_DISPLAY = 0
+  Command disp;
+  disp.set(FIELD_DISPLAY, 0);
+  CHECK(disp.frame() == g);
+  CHECK(r.set_raw(36, 6, 0) && r.raw_count() == 1);  // same slot: replaced
+  CHECK(r.set_raw(16, 0, 1) && r.set_raw(17, 0, 1) && r.set_raw(18, 0, 1));
+  CHECK(!r.set_raw(19, 0, 1));  // MAX_RAW
+  Command m;
+  m.merge(r);
+  CHECK(m.raw_count() == 4 && m.frame() == r.frame());
+}
+
 // Builds a response frame the way the indoor unit would (its header differs
 // from the one we send).
 static std::vector<uint8_t> make_response(uint8_t len_byte, uint8_t cmd, uint8_t fill) {
@@ -331,6 +378,7 @@ static void test_parser() {
 int main() {
   test_golden();
   test_command_api();
+  test_unverified_fields();
   test_parser();
   printf("%d checks, %d failures\n", checks, failures);
   return failures ? EXIT_FAILURE : EXIT_SUCCESS;
