@@ -1,11 +1,11 @@
-# esphome_airconintl
-Support for Aircon International and Hisense Mini-Splits via ESPHome
+# hisense_ac
+Support for Hisense Mini-Splits via ESPHome
 
-This ESPHome component provides full control and monitoring of Aircon International and Hisense mini-split air conditioning units via RS485 communication.
+This ESPHome component provides full control and monitoring of Hisense mini-split air conditioning units via RS485 communication.
 
 ## About the Hisense AEH-W4A1 Controller
 
-This component directly replaces the Hisense AEH-W4A1 (also labeled EH-W4A1) WiFi controller dongle. The AEH-W4A1 is the official smart controller for Hisense and Aircon International mini-split AC units.
+This component directly replaces the Hisense AEH-W4A1 (also labeled EH-W4A1) WiFi controller dongle. The AEH-W4A1 is the official smart controller for Hisense mini-split AC units.
 
 The dongle plugs into a dedicated 4-pin port on the indoor unit's control board with the following pinout:
 1. GND (black wire)
@@ -32,7 +32,7 @@ Add the following to your ESPHome YAML configuration:
 
 ```yaml
 external_components:
-  - source: github://pslawinski/esphome_airconintl
+  - source: github://pslawinski/hisense_ac
 
 climate:
   - platform: airconintl
