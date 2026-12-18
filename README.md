@@ -1,4 +1,4 @@
-# esphome_airconintl
+# hisense_ac
 Support for Aircon International and Hisense Mini-Splits via ESPHome
 
 This ESPHome component provides full control and monitoring of Aircon International and Hisense mini-split air conditioning units via RS485 communication.
@@ -33,16 +33,22 @@ Add the following to your ESPHome YAML configuration:
 
 ```yaml
 external_components:
-  - source: github://pslawinski/esphome_airconintl
+  - source: github://pslawinski/hisense_ac
 
 climate:
-  - platform: airconintl
+  - platform: hisense_ac
     name: "Mini Split AC"
     temperature_unit: "F"  # or "C"
     re_pin: GPIO12
     de_pin: GPIO13
     # Optional sensors (see below)
 ```
+
+### Upgrading from `airconintl`
+
+This project used to be `esphome_airconintl` with `platform: airconintl`. The old GitHub URL redirects, and `platform: airconintl` still works as a deprecated alias (it logs a warning when the config is validated). Change it to `platform: hisense_ac`; the options are the same. If your `external_components` entry lists `components: [airconintl]`, add `hisense_ac` to that list, or drop the list.
+
+Lambdas that refer to the C++ class should use `esphome::hisense_ac::AirconClimate`.
 
 ## Configuration Options
 
@@ -74,7 +80,7 @@ Example sensor configuration:
 
 ```yaml
 climate:
-  - platform: airconintl
+  - platform: hisense_ac
     # ... other options
     compressor_frequency:
       name: "Compressor Frequency"
@@ -99,7 +105,7 @@ The pinout of the connector is:
 
 ## Protocol
 
-`components/airconintl/protocol.h` builds command frames from individual fields instead of using captured byte arrays. Every settable field is written as `((value << 1) | 1) << shift`: the low bit tells the unit to apply that field, and fields with a zero flag are left alone. That's what lets a single frame change any combination of settings. The encoding was checked against all 78 frames captured from the original AEH-W4A1 dongle (`tests/golden_messages.h`).
+`components/hisense_ac/protocol.h` builds command frames from individual fields instead of using captured byte arrays. Every settable field is written as `((value << 1) | 1) << shift`: the low bit tells the unit to apply that field, and fields with a zero flag are left alone. That's what lets a single frame change any combination of settings. The encoding was checked against all 78 frames captured from the original AEH-W4A1 dongle (`tests/golden_messages.h`).
 
 Frames are `F4 F5`, `00 40 LEN`, a fixed header, the command byte (`0x65` set, `0x66` status), the body, a 16-bit sum of everything after `F4 F5`, and `F4 FB`. Any `F4` inside a frame is sent twice. `LEN` is the number of bytes between itself and the checksum: `0x0B` for an acknowledgement, `0x49` for the usual 82-byte status frame, and `0x97` for the 160-byte status frame some units send.
 

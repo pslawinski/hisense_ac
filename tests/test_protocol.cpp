@@ -1,4 +1,4 @@
-// Host-side tests for components/airconintl/protocol.h.
+// Host-side tests for components/hisense_ac/protocol.h.
 //
 //   g++ -std=c++17 -Wall -Wextra -Werror -o test_protocol tests/test_protocol.cpp && ./test_protocol
 //
@@ -12,10 +12,10 @@
 #include <string>
 #include <vector>
 
-#include "../components/airconintl/protocol.h"
+#include "../components/hisense_ac/protocol.h"
 #include "golden_messages.h"
 
-using namespace esphome::airconintl::proto;
+using namespace esphome::hisense_ac::proto;
 
 static int failures = 0;
 static int checks = 0;

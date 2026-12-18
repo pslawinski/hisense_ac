@@ -18,9 +18,9 @@
 #include "device_status.h"
 
 namespace esphome {
-namespace airconintl {
+namespace hisense_ac {
 
-static const char *const TAG = "aircon_climate";
+static const char *const TAG = "hisense_ac";
 
 class AirconClimate : public PollingComponent, public climate::Climate, public uart::UARTDevice {
  public:
@@ -775,5 +775,5 @@ class AirconClimate : public PollingComponent, public climate::Climate, public u
   float heat_target_{NAN};
 };
 
-}  // namespace airconintl
+}  // namespace hisense_ac
 }  // namespace esphome

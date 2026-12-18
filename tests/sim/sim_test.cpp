@@ -11,10 +11,10 @@
 #include <string>
 #include <vector>
 
-#include "components/airconintl/aircon_climate.h"
+#include "components/hisense_ac/aircon_climate.h"
 
 using namespace esphome;
-using namespace esphome::airconintl;
+using namespace esphome::hisense_ac;
 
 // ---------------------------------------------------------------- clock + log
 static uint32_t g_now = 0;

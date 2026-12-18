@@ -32,7 +32,7 @@
 #include <vector>
 
 namespace esphome {
-namespace airconintl {
+namespace hisense_ac {
 namespace proto {
 
 static const uint8_t CMD_SET = 0x65;
@@ -337,5 +337,5 @@ class FrameParser {
 };
 
 }  // namespace proto
-}  // namespace airconintl
+}  // namespace hisense_ac
 }  // namespace esphome

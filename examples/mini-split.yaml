@@ -3,7 +3,7 @@ esphome:
   friendly_name: Mini Split AC
 
 external_components:
-  - source: github://pslawinski/esphome_airconintl
+  - source: github://pslawinski/hisense_ac
 
 uart:
   tx_pin: 1
@@ -14,7 +14,7 @@ uart:
   # debug:
 
 climate:
-  - platform: airconintl
+  - platform: hisense_ac
     name: "Mini Split AC"
     temperature_unit: "F"
     re_pin: GPIO12
